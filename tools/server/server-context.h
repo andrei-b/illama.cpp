@@ -107,6 +107,9 @@ struct server_context {
     // not thread-safe, should only be used from the main thread
     server_context_meta get_meta() const;
 
+    // Find cosine-nearest input embeddings for a vocabulary token.
+    json get_token_embedding_neighbors(llama_token token, int32_t top_k) const;
+
     // note: must be set before load_model() is called
     void set_state_callback(server_state_callback_t callback);
 };
@@ -148,6 +151,7 @@ struct server_routes {
     server_http_context::handler_t get_models;
     server_http_context::handler_t post_tokenize;
     server_http_context::handler_t post_detokenize;
+    server_http_context::handler_t post_visualizer_token_neighbors;
     server_http_context::handler_t post_embeddings;
     server_http_context::handler_t post_embeddings_oai;
     server_http_context::handler_t post_rerank;

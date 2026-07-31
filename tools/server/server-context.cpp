@@ -6,6 +6,7 @@
 #include "server-queue.h"
 #include "server-schema.h"
 #include "server-stream.h"
+#include "server-visualizer.h"
 
 #include "build-info.h"
 #include "common.h"
@@ -23,6 +24,8 @@
 #include <exception>
 #include <memory>
 #include <filesystem>
+#include <mutex>
+#include <unordered_map>
 #include <utility>
 #include <fstream>
 
@@ -63,6 +66,31 @@ enum slot_state {
     SLOT_STATE_DONE_PROMPT,
     SLOT_STATE_GENERATING,
 };
+
+static const char * slot_state_to_visualizer_phase(slot_state state) {
+    switch (state) {
+        case SLOT_STATE_IDLE:              return "idle";
+        case SLOT_STATE_WAIT_OTHER:        return "waiting";
+        case SLOT_STATE_STARTED:           return "starting";
+        case SLOT_STATE_PROCESSING_PROMPT: return "prompt-processing";
+        case SLOT_STATE_DONE_PROMPT:       return "prompt-complete";
+        case SLOT_STATE_GENERATING:        return "token-generation";
+    }
+    return "unknown";
+}
+
+static std::string visualizer_token_piece(const llama_vocab * vocab, llama_token token) {
+    const std::string piece = common_token_to_piece(vocab, token, true);
+    if (is_valid_utf8(piece)) {
+        return piece;
+    }
+
+    std::string escaped;
+    for (const unsigned char byte : piece) {
+        escaped += string_format("\\x%02X", byte);
+    }
+    return escaped;
+}
 
 struct server_slot; // forward declaration
 
@@ -278,6 +306,7 @@ struct server_slot {
     int64_t t_start_process_prompt;
     int64_t t_start_generation;
     int64_t t_print_last = 0;
+    int64_t t_last_visualizer_token = 0;
     int32_t n_decoded_last = 0;
 
     double t_prompt_processing = 0.0; // ms
@@ -295,6 +324,7 @@ struct server_slot {
         SLT_DBG(*this, "%s", "\n");
 
         n_prompt_tokens_cache = 0;
+        t_last_visualizer_token = 0;
 
         last_nl_pos    = 0;
         generated_text = "";
@@ -878,6 +908,8 @@ public:
         }
     }
 
+    json get_token_embedding_neighbors(llama_token token, int32_t top_k) const;
+
 private:
     // note: accessing these fields outside of this class is not thread-safe
     // use server_context methods instead
@@ -922,6 +954,9 @@ private:
 
     json json_ui_settings = json::object();
 
+    mutable std::mutex visualizer_neighbors_mutex;
+    mutable std::unordered_map<llama_token, json> visualizer_neighbors_cache;
+
     // Necessary similarity of prompt for slot selection
     float slot_prompt_similarity = 0.0f;
 
@@ -932,6 +967,86 @@ private:
     bool sleeping = false;
 
     int64_t t_last_load_progress_ms = 0;
+
+    void visualizer_publish_slots() const {
+        if (!server_visualizer_enabled()) {
+            return;
+        }
+
+        json data;
+        data["slots"] = json::array();
+        for (const auto & slot : slots) {
+            data["slots"].push_back({
+                { "id", slot.id },
+                { "phase", slot_state_to_visualizer_phase(slot.state) },
+                { "is_processing", slot.is_processing() },
+                { "n_ctx", slot.n_ctx },
+                { "kv_tokens", slot.prompt.n_tokens() },
+                { "cached_tokens", slot.n_prompt_tokens_cache },
+                { "prompt_tokens_processed", slot.n_prompt_tokens_processed },
+                { "generated_tokens", slot.n_decoded },
+            });
+        }
+        server_visualizer_publish("slots", data);
+    }
+
+    void visualizer_publish_phase(const server_slot & slot) const {
+        server_visualizer_publish("phase", {
+            { "slot_id", slot.id },
+            { "phase", slot_state_to_visualizer_phase(slot.state) },
+            { "n_ctx", slot.n_ctx },
+            { "kv_tokens", slot.prompt.n_tokens() },
+        });
+    }
+
+    json visualizer_probability_neighbors(const server_slot & slot, llama_token selected, int idx) const {
+        json alternatives = json::array();
+        if (!server_visualizer_enabled() || idx < 0) {
+            return alternatives;
+        }
+
+        for (const auto & candidate : get_token_probabilities(slot.ctx_tgt, idx, 13)) {
+            if (candidate.id == selected) {
+                continue;
+            }
+            alternatives.push_back({
+                { "id", candidate.id },
+                { "text", visualizer_token_piece(vocab, candidate.id) },
+                { "probability", candidate.p },
+            });
+            if (alternatives.size() == 12) {
+                break;
+            }
+        }
+        return alternatives;
+    }
+
+    void visualizer_publish_token(
+            server_slot & slot,
+            const completion_token_output & result,
+            int64_t t_now,
+            const json & probability_neighbors = json::array()) const {
+        if (!server_visualizer_enabled()) {
+            return;
+        }
+
+        const double latency_ms = slot.t_last_visualizer_token > 0
+            ? (t_now - slot.t_last_visualizer_token) / 1000.0
+            : slot.t_prompt_processing;
+        slot.t_last_visualizer_token = t_now;
+
+        server_visualizer_publish("token", {
+            { "slot_id", slot.id },
+            { "token_id", result.tok },
+            { "text", visualizer_token_piece(vocab, result.tok) },
+            { "latency_ms", latency_ms },
+            { "generated_tokens", slot.n_decoded },
+            { "elapsed_generation_ms", slot.t_token_generation },
+            { "kv_tokens", slot.prompt.n_tokens() },
+            { "n_ctx", slot.n_ctx },
+            { "probability_neighbors", probability_neighbors },
+        });
+    }
 
     void destroy() {
         spec.reset();
@@ -1790,6 +1905,8 @@ private:
         slot.state = slot.task->is_child()
             ? SLOT_STATE_WAIT_OTHER // wait for the parent to process prompt
             : SLOT_STATE_STARTED;
+        visualizer_publish_phase(slot);
+        visualizer_publish_slots();
 
         // reset server kill-switch counter
         n_empty_consecutive = 0;
@@ -3073,6 +3190,7 @@ private:
                         slot.t_start_generation = 0;
 
                         slot.state = SLOT_STATE_PROCESSING_PROMPT;
+                        visualizer_publish_phase(slot);
 
                         SLT_TRC(slot, "new prompt, n_ctx_slot = %d, n_keep = %d, task.n_tokens = %d\n",
                                 slot.n_ctx, slot.task->params.n_keep, slot.task->n_tokens());
@@ -3728,6 +3846,7 @@ private:
 
                 // prompt evaluated for next-token prediction
                 slot.state = SLOT_STATE_GENERATING;
+                visualizer_publish_phase(slot);
 
                 if (slot.can_speculate()) {
                     common_speculative_begin(spec.get(), slot.id, slot.prompt.tokens.get_text_tokens());
@@ -3776,6 +3895,9 @@ private:
             if (slot.task->params.sampling.n_probs > 0) {
                 populate_token_probs(slot, result, slot.task->params.post_sampling_probs, params_base.special, tok_idx);
             }
+
+            const json probability_neighbors = visualizer_probability_neighbors(slot, result.tok, tok_idx);
+            visualizer_publish_token(slot, result, t_now, probability_neighbors);
 
             if (!process_token(result, slot)) {
                 // release slot because of stop condition
@@ -3899,6 +4021,7 @@ private:
                 // TODO: set result.probs
 
                 slot.n_decoded += 1;
+                visualizer_publish_token(slot, result, t_now);
 
                 if (!process_token(result, slot)) {
                     slot.print_timings();
@@ -3914,6 +4037,8 @@ private:
 
             SLT_DBG(slot, "accepted %d/%d draft tokens, new n_tokens = %d\n", (int) ids.size() - 1, (int) n_draft, slot.prompt.n_tokens());
         });
+
+        visualizer_publish_slots();
     }
 
     int get_slot_n_ctx() {
@@ -3924,6 +4049,59 @@ private:
         return server_response_reader(queue_tasks, queue_results, HTTP_POLLING_SECONDS);
     }
 };
+
+json server_context_impl::get_token_embedding_neighbors(llama_token token, int32_t top_k) const {
+    if (top_k < 1 || top_k > 50) {
+        throw std::invalid_argument("\"k\" must be between 1 and 50");
+    }
+    if (model_tgt == nullptr || vocab == nullptr) {
+        throw std::runtime_error("the model is not currently loaded");
+    }
+
+    const int32_t n_vocab = llama_vocab_n_tokens(vocab);
+    if (token < 0 || token >= n_vocab) {
+        throw std::invalid_argument("\"token_id\" is outside the model vocabulary");
+    }
+
+    std::lock_guard<std::mutex> lock(visualizer_neighbors_mutex);
+    auto found = visualizer_neighbors_cache.find(token);
+    if (found == visualizer_neighbors_cache.end()) {
+        constexpr int32_t cache_count = 50;
+        std::vector<llama_token> neighbor_tokens(cache_count);
+        std::vector<float> similarities(cache_count);
+        const int32_t count = llama_model_token_embedding_neighbors(
+                model_tgt, token, cache_count, neighbor_tokens.data(), similarities.data());
+        if (count < 0) {
+            throw std::runtime_error("input-token embeddings are unavailable for this model");
+        }
+
+        json all = json::array();
+        for (int32_t i = 0; i < count; ++i) {
+            all.push_back({
+                { "id", neighbor_tokens[i] },
+                { "text", visualizer_token_piece(vocab, neighbor_tokens[i]) },
+                { "similarity", similarities[i] },
+            });
+        }
+        if (visualizer_neighbors_cache.size() >= 256) {
+            visualizer_neighbors_cache.erase(visualizer_neighbors_cache.begin());
+        }
+        found = visualizer_neighbors_cache.emplace(token, std::move(all)).first;
+    }
+
+    json neighbors = json::array();
+    for (int32_t i = 0; i < top_k && i < (int32_t) found->second.size(); ++i) {
+        neighbors.push_back(found->second[i]);
+    }
+
+    return {
+        { "token", {
+            { "id", token },
+            { "text", visualizer_token_piece(vocab, token) },
+        }},
+        { "embedding_neighbors", std::move(neighbors) },
+    };
+}
 
 //
 // server_context (public API)
@@ -3997,6 +4175,10 @@ server_context_meta server_context::get_meta() const {
         /* model_size             */ llama_model_size(impl->model_tgt),
         /* model_ftype            */ ftype_name,
     };
+}
+
+json server_context::get_token_embedding_neighbors(llama_token token, int32_t top_k) const {
+    return impl->get_token_embedding_neighbors(token, top_k);
 }
 
 // generator-like API for HTTP response generation
@@ -4900,6 +5082,20 @@ void server_routes::init_routes() {
         }
 
         res->ok(json{{"tokens", std::move(tokens_response)}});
+        return res;
+    };
+
+    this->post_visualizer_token_neighbors = [this](const server_http_req & req) {
+        auto res = create_response();
+        const json body = json::parse(req.body);
+        if (!body.contains("token_id") || !body.at("token_id").is_number_integer()) {
+            res->error(format_error_response("\"token_id\" must be an integer", ERROR_TYPE_INVALID_REQUEST));
+            return res;
+        }
+
+        const llama_token token = body.at("token_id");
+        const int32_t top_k = json_value(body, "k", 12);
+        res->ok(ctx_server.get_token_embedding_neighbors(token, top_k));
         return res;
     };
 

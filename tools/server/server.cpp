@@ -4,6 +4,7 @@
 #include "server-cors-proxy.h"
 #include "server-stream.h"
 #include "server-tools.h"
+#include "server-visualizer.h"
 
 #include "arg.h"
 #include "build-info.h"
@@ -129,6 +130,8 @@ int llama_server(common_params & params, int argc, char ** argv) {
     // router server never loads a model and must not touch the GPU
     const bool is_router_server = params.model.path.empty()
                                && params.model.hf_repo.empty();
+
+    server_visualizer_set_enabled(params.visualize_inference && !is_router_server);
 
     // skip device enumeration so the CUDA primary context stays uncreated
     common_params_print_info(params, !is_router_server);
@@ -263,6 +266,11 @@ int llama_server(common_params & params, int argc, char ** argv) {
     // Save & load slots
     ctx_http.get ("/slots",                    ex_wrapper(routes.get_slots));
     ctx_http.post("/slots/:id_slot",           ex_wrapper(routes.post_slots));
+    if (params.visualize_inference && !is_router_server) {
+        ctx_http.get("/visualizer",             ex_wrapper(server_visualizer_dashboard));
+        ctx_http.get("/visualizer/events",      ex_wrapper(server_visualizer_events));
+        ctx_http.post("/visualizer/token-neighbors", ex_wrapper(routes.post_visualizer_token_neighbors));
+    }
 
     // resumable streaming, the conversation_id is the session identity end to end. router and
     // child wire different handlers under the same paths: a child binds the local session

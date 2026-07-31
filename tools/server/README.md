@@ -215,6 +215,7 @@ For the full list of features, please refer to [server's changelog](https://gith
 | `--metrics` | enable prometheus compatible metrics endpoint (default: disabled)<br/>(env: LLAMA_ARG_ENDPOINT_METRICS) |
 | `--props` | enable changing global properties via POST /props (default: disabled)<br/>(env: LLAMA_ARG_ENDPOINT_PROPS) |
 | `--slots, --no-slots` | expose slots monitoring endpoint (default: enabled)<br/>(env: LLAMA_ARG_ENDPOINT_SLOTS) |
+| `--visualize-inference` | enable the live inference dashboard at `/visualizer` and its SSE telemetry stream at `/visualizer/events`<br/>(env: LLAMA_ARG_VISUALIZE_INFERENCE) |
 | `--slot-save-path PATH` | path to save slot kv cache (default: disabled) |
 | `--media-path PATH` | directory for loading local media files; files can be accessed via file:// URLs using relative paths (default: disabled) |
 | `--models-dir PATH` | directory containing models for the router server (default: disabled)<br/>(env: LLAMA_ARG_MODELS_DIR) |
@@ -657,6 +658,34 @@ With input 'á' (utf8 hex: C3 A1) on tinyllama/stories260k
 *Options:*
 
 `tokens`: Set the tokens to detokenize.
+
+### GET `/visualizer`: Live inference dashboard
+
+Start the server with `--visualize-inference`, then open `/visualizer` in a browser. The dashboard receives prompt-processing, token-generation, slot, timing, and KV-context telemetry from the SSE endpoint at `/visualizer/events`.
+
+Generated tokens are selectable. Selecting one shows the highest-probability alternative tokens captured at that generation step and queries its closest input-embedding neighbors. A token can also be selected by entering a vocabulary ID or text; multi-token text is split into selectable token pieces.
+
+### POST `/visualizer/token-neighbors`: Find input-embedding neighbors
+
+This endpoint is available when `--visualize-inference` is enabled. It finds vocabulary tokens whose input embeddings have the highest cosine similarity to the selected token. `k` must be between 1 and 50.
+
+```json
+{
+  "token_id": 123,
+  "k": 12
+}
+```
+
+```json
+{
+  "token": {"id": 123, "text": "example"},
+  "embedding_neighbors": [
+    {"id": 456, "text": "sample", "similarity": 0.8123}
+  ]
+}
+```
+
+The first request for a token scans the model's embedding table and can take noticeable time for a large vocabulary or an offloaded model. Results are cached for subsequent requests.
 
 ### POST `/apply-template`: Apply chat template to a conversation
 

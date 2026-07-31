@@ -19,6 +19,7 @@
 #include "models/models.h"
 
 #include "ggml.h"
+#include "ggml-backend.h"
 #include "ggml-cpp.h"
 
 #include <algorithm>
@@ -30,6 +31,7 @@
 #include <functional>
 #include <map>
 #include <numeric>
+#include <queue>
 #include <regex>
 #include <sstream>
 #include <stdexcept>
@@ -2385,6 +2387,105 @@ int32_t llama_model_n_swa(const llama_model * model) {
         return 0;
     }
     return model->hparams.n_swa;
+}
+
+int32_t llama_model_token_embedding_neighbors(
+        const llama_model * model,
+              llama_token token,
+                  int32_t top_k,
+              llama_token * neighbor_tokens,
+                    float * similarities) {
+    if (model == nullptr || model->tok_embd == nullptr || neighbor_tokens == nullptr || similarities == nullptr || top_k <= 0) {
+        return -1;
+    }
+
+    const ggml_tensor * embeddings = model->tok_embd;
+    const int64_t n_embd = embeddings->ne[0];
+    const int64_t n_vocab = std::min<int64_t>(embeddings->ne[1], model->vocab.n_tokens());
+    if (token < 0 || token >= n_vocab || n_embd <= 0 || n_vocab <= 1) {
+        return -2;
+    }
+
+    const ggml_type_traits * traits = ggml_get_type_traits(embeddings->type);
+    if (embeddings->type != GGML_TYPE_F32 && (traits == nullptr || traits->to_float == nullptr)) {
+        return -3;
+    }
+
+    const size_t row_bytes  = ggml_row_size(embeddings->type, n_embd);
+    const size_t row_stride = embeddings->nb[1];
+    if (row_bytes == 0 || row_stride < row_bytes) {
+        return -3;
+    }
+
+    auto decode_row = [&](const void * source, float * destination) {
+        if (embeddings->type == GGML_TYPE_F32) {
+            std::memcpy(destination, source, n_embd * sizeof(float));
+        } else {
+            traits->to_float(source, destination, n_embd);
+        }
+    };
+
+    std::vector<uint8_t> selected_raw(row_bytes);
+    std::vector<float> selected(n_embd);
+    ggml_backend_tensor_get(embeddings, selected_raw.data(), token * row_stride, row_bytes);
+    decode_row(selected_raw.data(), selected.data());
+
+    double selected_norm_sq = 0.0;
+    for (float value : selected) {
+        selected_norm_sq += (double) value * value;
+    }
+    if (selected_norm_sq == 0.0) {
+        return -4;
+    }
+    const double selected_norm = std::sqrt(selected_norm_sq);
+
+    using neighbor = std::pair<float, llama_token>;
+    std::priority_queue<neighbor, std::vector<neighbor>, std::greater<neighbor>> best;
+    std::vector<float> candidate(n_embd);
+
+    // Download rows in batches to avoid one backend synchronization per token.
+    constexpr int64_t rows_per_batch = 256;
+    std::vector<uint8_t> raw(rows_per_batch * row_stride);
+    for (int64_t first = 0; first < n_vocab; first += rows_per_batch) {
+        const int64_t rows = std::min<int64_t>(rows_per_batch, n_vocab - first);
+        const size_t bytes = (rows - 1) * row_stride + row_bytes;
+        ggml_backend_tensor_get(embeddings, raw.data(), first * row_stride, bytes);
+
+        for (int64_t row = 0; row < rows; ++row) {
+            const llama_token candidate_token = first + row;
+            if (candidate_token == token) {
+                continue;
+            }
+
+            decode_row(raw.data() + row * row_stride, candidate.data());
+
+            double dot = 0.0;
+            double candidate_norm_sq = 0.0;
+            for (int64_t i = 0; i < n_embd; ++i) {
+                dot += (double) selected[i] * candidate[i];
+                candidate_norm_sq += (double) candidate[i] * candidate[i];
+            }
+            if (candidate_norm_sq == 0.0) {
+                continue;
+            }
+
+            const float similarity = dot / (selected_norm * std::sqrt(candidate_norm_sq));
+            if ((int32_t) best.size() < top_k) {
+                best.emplace(similarity, candidate_token);
+            } else if (similarity > best.top().first) {
+                best.pop();
+                best.emplace(similarity, candidate_token);
+            }
+        }
+    }
+
+    const int32_t count = best.size();
+    for (int32_t i = count - 1; i >= 0; --i) {
+        similarities[i] = best.top().first;
+        neighbor_tokens[i] = best.top().second;
+        best.pop();
+    }
+    return count;
 }
 
 

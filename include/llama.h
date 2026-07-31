@@ -572,6 +572,16 @@ extern "C" {
     LLAMA_API int32_t llama_model_n_head_kv    (const struct llama_model * model);
     LLAMA_API int32_t llama_model_n_swa        (const struct llama_model * model);
 
+    // Finds the closest input-token embeddings by cosine similarity.
+    // The selected token is excluded from the result.
+    // Returns the number of results written, or a negative value on error.
+    LLAMA_API int32_t llama_model_token_embedding_neighbors(
+            const struct llama_model * model,
+                            llama_token token,
+                                int32_t top_k,
+                            llama_token * neighbor_tokens,
+                                  float * similarities);
+
     // Get the model's RoPE frequency scaling factor
     LLAMA_API float llama_model_rope_freq_scale_train(const struct llama_model * model);
 
